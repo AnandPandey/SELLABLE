@@ -41,6 +41,7 @@ from apps.api.gateway.types import Decision, Proposal, ProposalItem  # noqa: E40
 from apps.api.products import CATALOG  # noqa: E402
 from mcp_server import store  # noqa: E402
 from mcp_server.observability import observe_tool_call  # noqa: E402
+from mcp_server.output_schemas import OUTPUT_SCHEMAS  # noqa: E402
 
 
 def _package_version() -> str:
@@ -757,10 +758,26 @@ def _validate_args(schema: dict[str, Any], arguments: dict[str, Any]) -> tuple[d
     return cleaned, None
 
 
+def negotiated_version(params: Any) -> str:
+    """The protocol version `initialize` answers with: the client's if supported, else ours."""
+    asked = params.get("protocolVersion") if isinstance(params, dict) else None
+    return asked if asked in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0]
+
+
+def _listed_tools(version: str | None) -> list[dict[str, Any]]:
+    """`outputSchema` arrived in 2025-06-18. Versions are dates, so they compare as text.
+    A client whose version is not known gets the list without it."""
+    if version is None or version < "2025-06-18":
+        return TOOLS
+    return [{**tool, "outputSchema": OUTPUT_SCHEMAS[tool["name"]]} for tool in TOOLS]
+
+
 def handle_message(msg: dict[str, Any],
-                   ask: Callable[[Any, str], str] | None = None) -> str | None:
+                   ask: Callable[[Any, str], str] | None = None,
+                   version: str | None = None) -> str | None:
     """Answer one message. `ask(request_id, text)` returns the user's answer; a transport that
-    cannot ask leaves it out, and an order that needs an answer is then refused."""
+    cannot ask leaves it out, and an order that needs an answer is then refused. `version` is
+    the protocol version negotiated with this client, if the transport knows it."""
     if not isinstance(msg, dict):  # e.g. a batch array or a bare string on the stdio pipe
         return _error(None, -32600, "invalid request: expected a JSON object")
     method = msg.get("method")
@@ -771,9 +788,7 @@ def handle_message(msg: dict[str, Any],
     if params is not None and not isinstance(params, dict):
         return _error(req_id, -32602, "invalid params: expected an object")
     if method == "initialize":
-        asked = (params or {}).get("protocolVersion")
-        version = asked if asked in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0]
-        return _result(req_id, {"protocolVersion": version,
+        return _result(req_id, {"protocolVersion": negotiated_version(params),
                                 "capabilities": {"tools": {}, "prompts": {}},
                                 "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS})
     if method == "ping":
@@ -799,7 +814,7 @@ def handle_message(msg: dict[str, Any],
             {"role": "user", "content": {"type": "text", "text": text}}
         ]})
     if method == "tools/list":
-        return _result(req_id, {"tools": TOOLS})
+        return _result(req_id, {"tools": _listed_tools(version)})
     if method == "tools/call":
         params = params or {}
         name = params.get("name", "")
@@ -913,6 +928,7 @@ class _StdioSession:
         self.waiting: deque[dict[str, Any]] = deque()
         self.can_ask = False
         self.asked = 0
+        self.version: str | None = None
 
     def run(self) -> None:
         while True:
@@ -931,7 +947,8 @@ class _StdioSession:
                 return  # a late reply to a question that is already closed
             if msg.get("method") == "initialize":
                 self.can_ask = _supports_form_elicitation(msg.get("params"))
-        resp = handle_message(msg, self.ask if self.can_ask else None)
+                self.version = negotiated_version(msg.get("params"))
+        resp = handle_message(msg, self.ask if self.can_ask else None, self.version)
         if resp is not None:
             _send(resp)
 
